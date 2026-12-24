@@ -1,7 +1,7 @@
 import re
 
-APP_VERSION = "1.1.0"
-# Đổi thành "ten-github-cua-ban/ten-repo" sau khi tạo repo GitHub
+APP_VERSION = "1.2.0"
+# Giữ nguyên đúng "ten-tai-khoan/ten-repo" GitHub của bạn
 GITHUB_REPO = "thuantc4-ai/dichManHinh"
 
 # Ẩn cửa sổ khỏi trình chụp màn hình (Windows 10 2004+)
@@ -15,6 +15,22 @@ USER_AGENT = (
 VIETNAMESE_CHARS_RE = re.compile(
     r"[ăâđêôơưĂÂĐÊÔƠƯàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]"
 )
+
+# Nhận diện chữ Hán & xóa dấu cách thừa giữa các chữ Hán
+CJK_CHARS_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+CJK_SPACE_RE = re.compile(
+    r"(?<=[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef]) +"
+    r"(?=[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef])"
+)
+
+# Danh sách mã ngôn ngữ dự phòng để khớp gói OCR Windows
+OCR_LANG_FALLBACKS = {
+    "en-US": ["en-US", "en-GB", "en"],
+    "zh-Hans": ["zh-Hans-CN", "zh-Hans", "zh-CN", "zh-Hans-SG"],
+    "zh-Hant": ["zh-Hant-TW", "zh-Hant-HK", "zh-Hant", "zh-TW", "zh-HK"],
+    "ja": ["ja-JP", "ja"],
+    "ko": ["ko-KR", "ko"],
+}
 
 POS_LABELS_VI = {
     "NOUN": "Danh từ",
