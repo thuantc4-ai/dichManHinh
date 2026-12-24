@@ -2,7 +2,7 @@ import re
 
 APP_VERSION = "1.1.0"
 # Đổi thành "ten-github-cua-ban/ten-repo" sau khi tạo repo GitHub
-GITHUB_REPO = "TEN_GITHUB/DichManHinh"
+GITHUB_REPO = "thuantc4-ai/dichManHinh"
 
 # Ẩn cửa sổ khỏi trình chụp màn hình (Windows 10 2004+)
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
