@@ -329,7 +329,7 @@ class ControlBar(QWidget):
             region=self.region,
             ocr_lang=ocr_lang,
             target_lang="vi",
-            interval_ms=350,
+            interval_ms=160,
         )
         self.worker.translated.connect(self.overlay.set_text)
         self.worker.status_changed.connect(self.overlay.set_text)
