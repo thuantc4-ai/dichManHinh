@@ -91,9 +91,8 @@ class ControlBar(QWidget):
 
         self.lang_combo = QComboBox()
         self.lang_combo.addItem("Anh -> Việt", "en-US")
-        self.lang_combo.addItem("Nhật -> Việt", "ja")
-        self.lang_combo.addItem("Trung -> Việt", "zh-Hans")
-        self.lang_combo.addItem("Hàn -> Việt", "ko")
+        self.lang_combo.addItem("Trung (Giản) -> Việt", "zh-Hans")
+        self.lang_combo.addItem("Trung (Phồn) -> Việt", "zh-Hant")  
         self.lang_combo.currentIndexChanged.connect(self.on_language_changed)
 
         self.btn_start = QPushButton("▶ Bắt đầu")
