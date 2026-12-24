@@ -1,6 +1,6 @@
 import re
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 # Giữ nguyên đúng "ten-tai-khoan/ten-repo" GitHub của bạn
 GITHUB_REPO = "thuantc4-ai/dichManHinh"
 
