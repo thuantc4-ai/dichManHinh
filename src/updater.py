@@ -1,130 +1,206 @@
-import sys
-import os
 import json
-import tempfile
+import os
+import re
 import subprocess
+import sys
+import tempfile
+import urllib.error
 import urllib.request
+
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from config import APP_VERSION, GITHUB_REPO, USER_AGENT
-from utils import parse_version
+from config import APP_VERSION
+
+GITHUB_REPO = "thuantc4-ai/dichManHinh"
+GITHUB_LATEST_RELEASE_URL = (
+    f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+)
+USER_AGENT = f"DichManHinh-Updater/{APP_VERSION}"
+
+
+def _parse_version(version_str: str) -> tuple[int, ...]:
+    """Chuyển chuỗi phiên bản (vd 'v1.10.2') thành tuple số nguyên để so sánh chính xác."""
+    cleaned = version_str.strip().lstrip("vV")
+    nums = re.findall(r"\d+", cleaned)
+    return tuple(int(n) for n in nums) if nums else (0,)
 
 
 class UpdateChecker(QThread):
-    update_available = pyqtSignal(str, str, str)
+    """Kiểm tra thẳng phiên bản mới nhất trên GitHub Releases."""
+
+    update_available = pyqtSignal(str, str, str)  # latest_ver, download_url, notes
     up_to_date = pyqtSignal(str)
     error_occurred = pyqtSignal(str)
 
-    def __init__(self, silent: bool = True):
+    def __init__(self, silent: bool = False):
         super().__init__()
         self.silent = silent
 
     def run(self):
-        self.setPriority(QThread.Priority.LowPriority)
-        if not GITHUB_REPO or "TEN_GITHUB" in GITHUB_REPO:
-            if not self.silent:
-                self.error_occurred.emit(
-                    "Chưa cấu hình GITHUB_REPO trong file config.py.\n"
-                    "Hãy thay 'TEN_GITHUB/DichManHinh' bằng repo GitHub của bạn."
-                )
-            return
-
         try:
-            api_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
             req = urllib.request.Request(
-                api_url,
+                GITHUB_LATEST_RELEASE_URL,
                 headers={
                     "User-Agent": USER_AGENT,
                     "Accept": "application/vnd.github+json",
                 },
             )
-            with urllib.request.urlopen(req, timeout=6) as resp:
+            with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
 
-            latest_ver = data.get("tag_name", "").lstrip("vV").strip()
+            tag_name = str(data.get("tag_name", "")).strip()
+            latest_ver = tag_name.lstrip("vV")
             if not latest_ver:
+                if not self.silent:
+                    self.error_occurred.emit("Không đọc được số phiên bản mới từ GitHub.")
                 return
 
-            if parse_version(latest_ver) > parse_version(APP_VERSION):
-                download_url = data.get("html_url", "")
+            if _parse_version(latest_ver) > _parse_version(APP_VERSION):
+                download_url = ""
                 for asset in data.get("assets", []):
-                    name = asset.get("name", "").lower()
+                    name = str(asset.get("name", "")).lower()
                     if name.endswith(".exe"):
-                        download_url = asset.get("browser_download_url", download_url)
+                        download_url = str(asset.get("browser_download_url", ""))
                         break
-                notes = (data.get("body") or "Bản cập nhật mới đã sẵn sàng.").strip()
-                self.update_available.emit(latest_ver, download_url, notes[:400])
-            elif not self.silent:
-                self.up_to_date.emit(f"Bạn đang dùng phiên bản mới nhất (v{APP_VERSION}).")
 
+                if not download_url:
+                    download_url = str(data.get("html_url", ""))
+
+                notes = str(data.get("body") or "Không có ghi chú cập nhật.").strip()
+                self.update_available.emit(latest_ver, download_url, notes)
+            else:
+                if not self.silent:
+                    self.up_to_date.emit(
+                        f"Bạn đang dùng phiên bản mới nhất (v{APP_VERSION})."
+                    )
+
+        except urllib.error.HTTPError as e:
+            if not self.silent:
+                if e.code == 404:
+                    self.up_to_date.emit(
+                        f"Chưa có bản phát hành nào mới hơn (hiện tại: v{APP_VERSION})."
+                    )
+                else:
+                    self.error_occurred.emit(f"Lỗi máy chủ GitHub (HTTP {e.code}).")
         except Exception as e:
             if not self.silent:
-                self.error_occurred.emit(f"Không kiểm tra được cập nhật: {e}")
+                self.error_occurred.emit(f"Không thể kiểm tra cập nhật:\n{e}")
 
 
 class UpdateDownloader(QThread):
+    """Tải file .exe phiên bản mới nhất về thư mục tạm."""
+
     finished_download = pyqtSignal(str)
     failed = pyqtSignal(str)
 
-    def __init__(self, url: str):
+    def __init__(self, download_url: str):
         super().__init__()
-        self.url = url
+        self.download_url = download_url
 
     def run(self):
+        dest_path = os.path.join(
+            tempfile.gettempdir(), f"DichManHinh_update_{os.getpid()}.exe"
+        )
         try:
-            temp_exe = os.path.join(tempfile.gettempdir(), "DichManHinh_update.exe")
-            req = urllib.request.Request(self.url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=30) as resp, open(temp_exe, "wb") as f:
+            req = urllib.request.Request(
+                self.download_url,
+                headers={"User-Agent": USER_AGENT},
+            )
+            with urllib.request.urlopen(req, timeout=60) as resp, open(
+                dest_path, "wb"
+            ) as out_file:
                 while True:
                     chunk = resp.read(65536)
                     if not chunk:
                         break
-                    f.write(chunk)
-            self.finished_download.emit(temp_exe)
+                    out_file.write(chunk)
+
+            self.finished_download.emit(dest_path)
         except Exception as e:
+            try:
+                if os.path.exists(dest_path):
+                    os.remove(dest_path)
+            except OSError:
+                pass
             self.failed.emit(str(e))
 
 
 def launch_self_replace_bat(new_exe_path: str):
-    """Tạo file .bat tạm để ghi đè file .exe đang chạy và mở lại trong môi trường sạch."""
-    current_exe = sys.executable
-    bat_path = os.path.join(tempfile.gettempdir(), "dichman_self_update.bat")
-    bat_content = (
-        "@echo off\r\n"
-        "chcp 65001 > nul\r\n"
-        'set "_MEIPASS2="\r\n'
-        'set "_PYI_APPLICATION_HOME_DIR="\r\n'
-        'set "_PYI_ARCHIVE_FILE="\r\n'
-        'set "_PYI_PARENT_PROCESS_LEVEL="\r\n'
-        'set "_PYI_SPLASH_IPC="\r\n'
-        'set "PYINSTALLER_RESET_ENVIRONMENT=1"\r\n'
-        "set /a RETRY=0\r\n"
-        ":WAIT_MOVE\r\n"
-        "timeout /t 1 /nobreak > nul\r\n"
-        f'move /y "{new_exe_path}" "{current_exe}" > nul 2>&1\r\n'
-        "if not errorlevel 1 goto LAUNCH\r\n"
-        "set /a RETRY+=1\r\n"
-        "if %RETRY% LSS 15 goto WAIT_MOVE\r\n"
-        ":LAUNCH\r\n"
-        f'start "" "{current_exe}"\r\n'
-        'del "%~f0"\r\n'
+    """Tạo script .bat đợi app cũ thoát hẳn, ghi đè .exe mới và mở lại với môi trường sạch."""
+    current_exe = os.path.abspath(sys.executable)
+    exe_dir = os.path.dirname(current_exe)
+    new_exe_abs = os.path.abspath(new_exe_path)
+    pid = os.getpid()
+
+    bat_path = os.path.join(tempfile.gettempdir(), f"dichmanhinh_update_{pid}.bat")
+
+    bat_content = f"""@echo off
+chcp 65001 >nul
+set "_MEIPASS="
+set "_MEIPASS2="
+set "PYI_APPLICATION_HOME_DIR="
+set "PYTHONPATH="
+set "PYTHONHOME="
+
+:: Đợi tiến trình con thoát hẳn (tối đa ~15 giây, dùng ping thay timeout để chạy ngầm không lỗi)
+set /a tries=0
+:wait_loop
+tasklist /FI "PID eq {pid}" 2>NUL | find /I "{pid}" >NUL
+if "%ERRORLEVEL%"=="0" (
+    set /a tries+=1
+    if %tries% LSS 15 (
+        ping 127.0.0.1 -n 2 >nul
+        goto wait_loop
     )
+    taskkill /PID {pid} /F >nul 2>&1
+)
+
+:: Đợi thêm ~1 giây để tiến trình bootloader cha của PyInstaller nhả khóa file .exe
+ping 127.0.0.1 -n 2 >nul
+
+:: Ghi đè file mới (dùng copy /Y để chạy ổn cả khi khác ổ C:/D:, thử tối đa 15 lần)
+set /a copy_tries=0
+:copy_loop
+copy /Y "{new_exe_abs}" "{current_exe}" >nul 2>&1
+if errorlevel 1 (
+    set /a copy_tries+=1
+    if %copy_tries% LSS 15 (
+        ping 127.0.0.1 -n 2 >nul
+        goto copy_loop
+    )
+    goto end_script
+)
+
+:: Xóa file tải tạm sau khi đã ghi đè thành công
+del /F /Q "{new_exe_abs}" >nul 2>&1
+
+:: Mở lại bản mới trong thư mục gốc của app
+cd /d "{exe_dir}"
+start "" "{current_exe}"
+
+:end_script
+:: Tự xóa file .bat tạm
+del /F /Q "%~f0" >nul 2>&1
+"""
+
     with open(bat_path, "w", encoding="utf-8") as f:
         f.write(bat_content)
 
-    # Xóa sạch biến môi trường tạm của bản cũ để PyInstaller giải nén bản mới bình thường
-    clean_env = {
-        k: v for k, v in os.environ.items()
-        if not k.startswith(("_PYI_", "_MEIPASS"))
-    }
-    if "PATH" in clean_env:
-        clean_env["PATH"] = os.pathsep.join(
-            p for p in clean_env["PATH"].split(os.pathsep) if "_MEI" not in p
-        )
-    clean_env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    clean_env = os.environ.copy()
+    for key in (
+        "_MEIPASS",
+        "_MEIPASS2",
+        "PYI_APPLICATION_HOME_DIR",
+        "PYTHONPATH",
+        "PYTHONHOME",
+    ):
+        clean_env.pop(key, None)
 
+    creation_flags = 0x00000008 | 0x08000000  # DETACHED_PROCESS | CREATE_NO_WINDOW
     subprocess.Popen(
-        ["cmd", "/c", bat_path],
+        ["cmd.exe", "/c", bat_path],
+        cwd=exe_dir,
         env=clean_env,
-        creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+        close_fds=True,
+        creationflags=creation_flags,
     )
