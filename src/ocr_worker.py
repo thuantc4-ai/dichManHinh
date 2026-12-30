@@ -33,6 +33,7 @@ def get_rapid_ocr():
             return _RAPID_ENGINE
         try:
             from rapidocr_onnxruntime import RapidOCR
+
             threads = min(4, max(2, (os.cpu_count() or 2) // 2))
             try:
                 _RAPID_ENGINE = RapidOCR(intra_op_num_threads=threads)
@@ -109,13 +110,15 @@ def format_items_layout(items: list[dict], is_zh: bool) -> str:
                 sep = " "
             line_parts.append(sep + row[i]["text"])
 
-        row_infos.append({
-            "text": "".join(line_parts),
-            "top": min(x["top"] for x in row),
-            "bottom": max(x["bottom"] for x in row),
-            "left": min(x["left"] for x in row),
-            "right": max(x["right"] for x in row),
-        })
+        row_infos.append(
+            {
+                "text": "".join(line_parts),
+                "top": min(x["top"] for x in row),
+                "bottom": max(x["bottom"] for x in row),
+                "left": min(x["left"] for x in row),
+                "right": max(x["right"] for x in row),
+            }
+        )
 
     # Tính ngưỡng tách đoạn dựa trên khoảng cách dòng thực tế của khối chữ
     gaps = [
@@ -149,12 +152,17 @@ def format_items_layout(items: list[dict], is_zh: bool) -> str:
                 and (max_right - prev["right"]) > max(avg_h * 3.0, block_width * 0.25)
             )
 
-            if (is_big_gap or is_short_end) and formatted_lines and formatted_lines[-1] != "":
+            if (
+                (is_big_gap or is_short_end)
+                and formatted_lines
+                and formatted_lines[-1] != ""
+            ):
                 formatted_lines.append("")
 
         formatted_lines.append(r["text"])
 
     return "\n".join(formatted_lines).strip()
+
 
 def run_rapid_ocr(engine, raw_bgra: bytes, width: int, height: int, is_zh: bool) -> str:
     """Nhận diện chữ trực tiếp từ buffer BGRA của mss bằng RapidOCR."""
@@ -182,21 +190,24 @@ def run_rapid_ocr(engine, raw_bgra: bytes, width: int, height: int, is_zh: bool)
         ys = [p[1] for p in box]
         top, bottom = float(min(ys)), float(max(ys))
         left, right = float(min(xs)), float(max(xs))
-        items.append({
-            "text": txt,
-            "top": top,
-            "bottom": bottom,
-            "left": left,
-            "right": right,
-            "cy": (top + bottom) / 2.0,
-            "h": max(1.0, bottom - top),
-        })
+        items.append(
+            {
+                "text": txt,
+                "top": top,
+                "bottom": bottom,
+                "left": left,
+                "right": right,
+                "cy": (top + bottom) / 2.0,
+                "h": max(1.0, bottom - top),
+            }
+        )
 
     return format_items_layout(items, is_zh)
 
 
 class OneShotOcrWorker(QThread):
     """Chụp và OCR đúng 1 lần cho tính năng Quét 1 từ trên màn hình."""
+
     text_extracted = pyqtSignal(str)
 
     def __init__(self, region: dict, ocr_lang: str = "en-US"):
@@ -204,7 +215,9 @@ class OneShotOcrWorker(QThread):
         self.region = region
         self.ocr_lang = ocr_lang
 
-    async def _ocr_winrt(self, engine: OcrEngine, raw_bgra: bytes, width: int, height: int) -> str:
+    async def _ocr_winrt(
+        self, engine: OcrEngine, raw_bgra: bytes, width: int, height: int
+    ) -> str:
         writer = DataWriter()
         writer.write_bytes(raw_bgra)
         buf = writer.detach_buffer()
@@ -232,11 +245,15 @@ class OneShotOcrWorker(QThread):
             with mss.mss() as sct:
                 shot = sct.grab(self.region)
                 if rapid_engine is not None:
-                    text = run_rapid_ocr(rapid_engine, shot.bgra, shot.width, shot.height, is_zh)
+                    text = run_rapid_ocr(
+                        rapid_engine, shot.bgra, shot.width, shot.height, is_zh
+                    )
                     text = text.replace("\n", "" if is_zh else " ")
                 elif winrt_engine is not None:
                     text = loop.run_until_complete(
-                        self._ocr_winrt(winrt_engine, shot.bgra, shot.width, shot.height)
+                        self._ocr_winrt(
+                            winrt_engine, shot.bgra, shot.width, shot.height
+                        )
                     )
                 else:
                     text = ""
@@ -251,6 +268,7 @@ class OneShotOcrWorker(QThread):
 
 class TranslationWorker(QThread):
     """Luồng nền chụp màn hình -> OCR (Windows OCR / RapidOCR) -> Dịch nhanh theo câu."""
+
     translated = pyqtSignal(str)
     status_changed = pyqtSignal(str)
 
@@ -312,18 +330,24 @@ class TranslationWorker(QThread):
                 words = list(line.words)
                 if words:
                     top = min(w.bounding_rect.y for w in words)
-                    bottom = max(w.bounding_rect.y + w.bounding_rect.height for w in words)
+                    bottom = max(
+                        w.bounding_rect.y + w.bounding_rect.height for w in words
+                    )
                     left = min(w.bounding_rect.x for w in words)
-                    right = max(w.bounding_rect.x + w.bounding_rect.width for w in words)
-                    items.append({
-                        "text": txt,
-                        "top": float(top),
-                        "bottom": float(bottom),
-                        "left": float(left),
-                        "right": float(right),
-                        "cy": (top + bottom) / 2.0,
-                        "h": max(1.0, float(bottom - top)),
-                    })
+                    right = max(
+                        w.bounding_rect.x + w.bounding_rect.width for w in words
+                    )
+                    items.append(
+                        {
+                            "text": txt,
+                            "top": float(top),
+                            "bottom": float(bottom),
+                            "left": float(left),
+                            "right": float(right),
+                            "cy": (top + bottom) / 2.0,
+                            "h": max(1.0, float(bottom - top)),
+                        }
+                    )
                 else:
                     items.append(None)
             except Exception:
@@ -376,7 +400,9 @@ class TranslationWorker(QThread):
             rapid_engine = get_rapid_ocr()
 
         if rapid_engine is None and not exact_match:
-            err_detail = f"\nChi tiết lỗi RapidOCR: {_RAPID_ERROR}" if _RAPID_ERROR else ""
+            err_detail = (
+                f"\nChi tiết lỗi RapidOCR: {_RAPID_ERROR}" if _RAPID_ERROR else ""
+            )
             self.status_changed.emit(f"Chưa có gói OCR '{self.ocr_lang}'.{err_detail}")
 
         if rapid_engine is None and winrt_engine is None:
@@ -417,7 +443,9 @@ class TranslationWorker(QThread):
                                 break
                             shot2 = sct.grab(self.region)
                             raw2 = shot2.bgra
-                            sample2 = np.frombuffer(raw2, dtype=np.uint8)[::64].astype(np.int16)
+                            sample2 = np.frombuffer(raw2, dtype=np.uint8)[::64].astype(
+                                np.int16
+                            )
                             still_moving = (
                                 sample2.shape != sample.shape
                                 or np.abs(sample2 - sample).mean() >= 1.4
@@ -432,17 +460,25 @@ class TranslationWorker(QThread):
                     prev_sample = sample
 
                     if rapid_engine is not None:
-                        text = run_rapid_ocr(rapid_engine, raw, shot.width, shot.height, is_zh)
+                        text = run_rapid_ocr(
+                            rapid_engine, raw, shot.width, shot.height, is_zh
+                        )
                     else:
                         text = loop.run_until_complete(
-                            self._run_winrt_ocr(winrt_engine, raw, shot.width, shot.height, is_zh)
+                            self._run_winrt_ocr(
+                                winrt_engine, raw, shot.width, shot.height, is_zh
+                            )
                         )
 
                     if not self._running:
                         break
 
                     min_len = 1 if CJK_CHARS_RE.search(text) else 2
-                    if not text or len(text) < min_len or not any(ch.isalpha() for ch in text):
+                    if (
+                        not text
+                        or len(text) < min_len
+                        or not any(ch.isalpha() for ch in text)
+                    ):
                         self._sleep(self.interval_s)
                         continue
 
