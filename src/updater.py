@@ -196,11 +196,18 @@ del /F /Q "%~f0" >nul 2>&1
     ):
         clean_env.pop(key, None)
 
-    creation_flags = 0x00000008 | 0x08000000  # DETACHED_PROCESS | CREATE_NO_WINDOW
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = subprocess.SW_HIDE
+
     subprocess.Popen(
         ["cmd.exe", "/c", bat_path],
         cwd=exe_dir,
         env=clean_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        startupinfo=startupinfo,
         close_fds=True,
-        creationflags=creation_flags,
+        creationflags=subprocess.CREATE_NO_WINDOW,
     )
