@@ -1,20 +1,29 @@
 import ctypes
 from ctypes import wintypes
 
-from PyQt6.QtCore import Qt, QRect, QPoint, QPointF, QEvent, pyqtSignal
-from PyQt6.QtGui import QPainter, QColor, QPen, QFont, QPalette
+from PyQt6.QtCore import (
+    QElapsedTimer,
+    QEvent,
+    QPoint,
+    QPointF,
+    QRect,
+    QRectF,
+    Qt,
+    QTimer,
+    pyqtSignal,
+)
+from PyQt6.QtGui import QColor, QCursor, QFont, QPainter, QPen, QRegion
 from PyQt6.QtWidgets import (
     QApplication,
-    QWidget,
-    QLabel,
     QFrame,
+    QLabel,
+    QPushButton,
     QScrollArea,
     QVBoxLayout,
-    QPushButton,
+    QWidget,
 )
 
 from ui_window_base import FramelessResizableWindow, ResizableCard
-from utils import apply_rounded_window, is_win11
 
 
 def _get_physical_cursor_pos() -> tuple[int, int] | None:
@@ -27,101 +36,296 @@ def _get_physical_cursor_pos() -> tuple[int, int] | None:
     return None
 
 
-class RegionSelector(QWidget):
-    """Lớp phủ mờ đa màn hình để chọn vùng OCR; tự đóng khi mất focus."""
-    region_selected = pyqtSignal(dict)
+def _make_passthrough_flags():
+    return (
+        Qt.WindowType.FramelessWindowHint
+        | Qt.WindowType.WindowStaysOnTopHint
+        | Qt.WindowType.Tool
+        | Qt.WindowType.WindowTransparentForInput
+        | Qt.WindowType.WindowDoesNotAcceptFocus
+    )
 
-    def __init__(self):
+
+class _SelectionBorder(QWidget):
+    """Khung viền xanh lá 2px rỗng giữa bằng SetWindowRgn -> chỉ 1 cửa sổ, không hở góc, không sụt FPS."""
+
+    def __init__(self, thickness: int = 2, color: str = "#00DC82"):
         super().__init__()
+        self._thickness = thickness
+        self.setWindowFlags(_make_passthrough_flags())
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setStyleSheet(f"background-color: {color};")
+
+    def update_rect(self, rect: QRect):
+        w, h = rect.width(), rect.height()
+        if w < 2 or h < 2:
+            self.hide()
+            return
+        t = self._thickness
+        outer = rect.adjusted(-t, -t, t, t)
+        self.setGeometry(outer)
+        if not self.isVisible():
+            self.show()
+        outer_local = QRect(0, 0, outer.width(), outer.height())
+        inner_local = QRect(t, t, w, h)
+        self.setMask(QRegion(outer_local).subtracted(QRegion(inner_local)))
+        self.raise_()
+
+
+class _ScreenDimOverlay(QWidget):
+    """Lớp phủ tối GPU cho từng màn hình phụ, cắt lỗ sáng khớp đúng DPI từng màn bằng setMask."""
+
+    def __init__(self, screen_rect: QRect, controller: "RegionSelector", opacity: float = 0.35):
+        super().__init__()
+        self._screen_rect = QRect(screen_rect)
+        self._controller = controller
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setStyleSheet("background-color: #000000;")
+        self.setWindowOpacity(opacity)
         self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setGeometry(self._screen_rect)
 
-        virtual_rect = QRect()
-        for screen in QApplication.screens():
-            virtual_rect = virtual_rect.united(screen.geometry())
-        if virtual_rect.isNull():
-            primary = QApplication.primaryScreen()
-            virtual_rect = primary.geometry() if primary else QRect(0, 0, 1920, 1080)
-        self.setGeometry(virtual_rect)
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.geometry() != self._screen_rect:
+            self.setGeometry(self._screen_rect)
 
-        self.origin = QPoint()
-        self.current = QPoint()
-        self._origin_phys: tuple[int, int] | None = None
-        self.selecting = False
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 90))
-        if self.selecting:
-            rect = QRect(self.origin, self.current).normalized()
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
-            painter.fillRect(rect, Qt.GlobalColor.transparent)
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-            painter.setPen(QPen(QColor(0, 220, 130), 2))
-            painter.drawRect(rect)
+    def update_hole(self, global_rect: QRect | None):
+        if global_rect is None:
+            self.clearMask()
+            return
+        geo = self.geometry()
+        inter = global_rect.intersected(geo)
+        if inter.width() < 2 or inter.height() < 2:
+            self.clearMask()
+            return
+        local_hole = inter.translated(-geo.topLeft())
+        self.setMask(QRegion(self.rect()).subtracted(QRegion(local_hole)))
 
     def mousePressEvent(self, event):
+        self._controller._handle_mouse_press(event)
+
+    def mouseMoveEvent(self, event):
+        self._controller._handle_mouse_move(event)
+
+    def mouseReleaseEvent(self, event):
+        self._controller._handle_mouse_release(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self._controller.close()
+
+    def focusOutEvent(self, event):
+        self._controller._schedule_focus_check()
+        super().focusOutEvent(event)
+
+
+class RegionSelector(QWidget):
+    """Phủ tối toàn màn hình bằng GPU và cắt sáng rõ vùng đang kéo bằng SetWindowRgn -> mượt không tụt FPS."""
+
+    region_selected = pyqtSignal(dict)
+
+    @classmethod
+    def clear_last_region(cls):
+        pass
+
+    def __init__(self, dim_opacity: float = 0.35):
+        super().__init__()
+        self._dim_opacity = dim_opacity
+        self._selecting = False
+        self._initializing = True
+        self._closing = False
+        self._cursor_overridden = False
+
+        self._origin_global = QPoint()
+        self._current_global = QPoint()
+        self._origin_phys: tuple[int, int] | None = None
+        self._move_timer = QElapsedTimer()
+
+        screens = QApplication.screens()
+        active_screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+        if active_screen is not None:
+            self._screen_rect = QRect(active_screen.geometry())
+        elif screens:
+            self._screen_rect = QRect(screens[0].geometry())
+        else:
+            self._screen_rect = QRect(0, 0, 1920, 1080)
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setStyleSheet("background-color: #000000;")
+        self.setWindowOpacity(self._dim_opacity)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setGeometry(self._screen_rect)
+
+        self._companions: list[_ScreenDimOverlay] = []
+        for scr in screens:
+            if scr is active_screen:
+                continue
+            self._companions.append(_ScreenDimOverlay(scr.geometry(), self, opacity=self._dim_opacity))
+
+        self._border = _SelectionBorder(thickness=2, color="#00DC82")
+
+    def _all_overlays(self):
+        return (self, *self._companions)
+
+    def _set_override_cursor(self):
+        if not self._cursor_overridden:
+            QApplication.setOverrideCursor(Qt.CursorShape.CrossCursor)
+            self._cursor_overridden = True
+
+    def _restore_override_cursor(self):
+        if self._cursor_overridden:
+            QApplication.restoreOverrideCursor()
+            self._cursor_overridden = False
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.geometry() != self._screen_rect:
+            self.setGeometry(self._screen_rect)
+        self._set_override_cursor()
+        for ov in self._companions:
+            ov.show()
+        self.raise_()
+        QTimer.singleShot(100, self._finish_init)
+
+    def _finish_init(self):
+        self._initializing = False
+
+    def _schedule_focus_check(self):
+        if self._selecting or self._initializing or self._closing:
+            return
+        QTimer.singleShot(20, self._check_focus_lost)
+
+    def _check_focus_lost(self):
+        if self._selecting or self._initializing or self._closing:
+            return
+        active = QApplication.activeWindow()
+        if active not in self._all_overlays():
+            self.close()
+
+    def update_hole(self, global_rect: QRect | None):
+        if global_rect is None:
+            self.clearMask()
+            return
+        geo = self.geometry()
+        inter = global_rect.intersected(geo)
+        if inter.width() < 2 or inter.height() < 2:
+            self.clearMask()
+            return
+        local_hole = inter.translated(-geo.topLeft())
+        self.setMask(QRegion(self.rect()).subtracted(QRegion(local_hole)))
+
+    def _update_all_visuals(self, global_rect: QRect | None):
+        for ov in self._all_overlays():
+            ov.update_hole(global_rect)
+        if global_rect is None:
+            self._border.hide()
+        else:
+            self._border.update_rect(global_rect)
+
+    def _hide_all_visuals(self):
+        self._border.hide()
+        for ov in self._companions:
+            ov.hide()
+        self.hide()
+
+    def _handle_mouse_press(self, event):
         if event.button() == Qt.MouseButton.RightButton:
             self.close()
             return
         if event.button() == Qt.MouseButton.LeftButton:
-            self.origin = event.position().toPoint()
-            self.current = self.origin
+            pos = event.globalPosition().toPoint()
+            self._origin_global = pos
+            self._current_global = pos
             self._origin_phys = _get_physical_cursor_pos()
-            self.selecting = True
-            self.update()
+            self._selecting = True
+            self._move_timer.start()
+            self._update_all_visuals(None)
 
-    def mouseMoveEvent(self, event):
-        if self.selecting:
-            self.current = event.position().toPoint()
-            self.update()
+    def _handle_mouse_move(self, event):
+        if not self._selecting:
+            return
+        self._current_global = event.globalPosition().toPoint()
+        if self._move_timer.isValid() and self._move_timer.elapsed() < 16:
+            return
+        self._move_timer.restart()
+        g_rect = QRect(self._origin_global, self._current_global).normalized()
+        self._update_all_visuals(g_rect)
 
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and self.selecting:
-            self.selecting = False
+    def _handle_mouse_release(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._selecting:
+            self._selecting = False
+            self._current_global = event.globalPosition().toPoint()
             end_phys = _get_physical_cursor_pos()
-            rect = QRect(self.origin, self.current).normalized()
+            g_rect = QRect(self._origin_global, self._current_global).normalized()
+
+            self._closing = True
+            self._hide_all_visuals()
+            self._restore_override_cursor()
+
+            if g_rect.width() > 10 and g_rect.height() > 10:
+                region = None
+                if self._origin_phys is not None and end_phys is not None:
+                    x1, y1 = self._origin_phys
+                    x2, y2 = end_phys
+                    left, right = min(x1, x2), max(x1, x2)
+                    top, bottom = min(y1, y2), max(y1, y2)
+                    if (right - left) > 10 and (bottom - top) > 10:
+                        region = {
+                            "left": left,
+                            "top": top,
+                            "width": right - left,
+                            "height": bottom - top,
+                        }
+
+                if region is None:
+                    scr = QApplication.screenAt(g_rect.center()) or QApplication.primaryScreen()
+                    dpr = scr.devicePixelRatio() if scr else self.devicePixelRatioF()
+                    region = {
+                        "left": int(g_rect.left() * dpr),
+                        "top": int(g_rect.top() * dpr),
+                        "width": int(g_rect.width() * dpr),
+                        "height": int(g_rect.height() * dpr),
+                    }
+
+                self.region_selected.emit(region)
+
             self.close()
 
-            if rect.width() <= 10 or rect.height() <= 10:
-                return
+    def mousePressEvent(self, event):
+        self._handle_mouse_press(event)
 
-            if self._origin_phys is not None and end_phys is not None:
-                x1, y1 = self._origin_phys
-                x2, y2 = end_phys
-                left, right = min(x1, x2), max(x1, x2)
-                top, bottom = min(y1, y2), max(y1, y2)
-                if (right - left) > 10 and (bottom - top) > 10:
-                    self.region_selected.emit({
-                        "left": left,
-                        "top": top,
-                        "width": right - left,
-                        "height": bottom - top,
-                    })
-                    return
+    def mouseMoveEvent(self, event):
+        self._handle_mouse_move(event)
 
-            dpr = self.devicePixelRatioF()
-            global_top_left = self.mapToGlobal(rect.topLeft())
-            self.region_selected.emit({
-                "left": int(global_top_left.x() * dpr),
-                "top": int(global_top_left.y() * dpr),
-                "width": int(rect.width() * dpr),
-                "height": int(rect.height() * dpr),
-            })
+    def mouseReleaseEvent(self, event):
+        self._handle_mouse_release(event)
 
     def focusOutEvent(self, event):
-        self.close()
+        self._schedule_focus_check()
         super().focusOutEvent(event)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
             self.close()
+
+    def closeEvent(self, event):
+        self._closing = True
+        self._restore_override_cursor()
+        self._border.close()
+        for ov in self._companions:
+            ov.close()
+        self._companions.clear()
+        super().closeEvent(event)
 
 
 class _MiniRegionButton(QPushButton):
@@ -150,13 +354,13 @@ class _MiniRegionButton(QPushButton):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        bg = QColor(56, 189, 248, 225) if self._hovered else QColor("#232834")
-        border = QColor(125, 211, 252, 240) if self._hovered else QColor("#3F4758")
+        bg = QColor(56, 189, 248, 235) if self._hovered else QColor(35, 40, 52, 210)
+        border = QColor(125, 211, 252, 245) if self._hovered else QColor(255, 255, 255, 65)
         painter.setBrush(bg)
         painter.setPen(QPen(border, 1))
         painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 6, 6)
 
-        fg = QColor("#0F172A") if self._hovered else QColor("#E2E8F0")
+        fg = QColor("#0F172A") if self._hovered else QColor("#FFFFFF")
         pen = QPen(fg, 1.6)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         painter.setPen(pen)
@@ -198,13 +402,13 @@ class _MiniResetButton(QPushButton):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        bg = QColor(239, 68, 68, 225) if self._hovered else QColor("#232834")
-        border = QColor(252, 165, 165, 240) if self._hovered else QColor("#3F4758")
+        bg = QColor(239, 68, 68, 235) if self._hovered else QColor(35, 40, 52, 210)
+        border = QColor(252, 165, 165, 245) if self._hovered else QColor(255, 255, 255, 65)
         painter.setBrush(bg)
         painter.setPen(QPen(border, 1))
         painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 6, 6)
 
-        fg = QColor("#FFFFFF") if self._hovered else QColor("#E2E8F0")
+        fg = QColor("#FFFFFF")
         pen = QPen(fg, 1.4)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
@@ -224,7 +428,7 @@ class _MiniResetButton(QPushButton):
 
 
 class _MiniCloseButton(QPushButton):
-    """Nút nhỏ 22x22 hình dấu trừ (−) đặt cạnh nút reset để đóng/ẩn khung dịch."""
+    """Nút nhỏ 22x22 hình dấu trừ (−) đặt cạnh nút reset để thoát hẳn ứng dụng."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -249,21 +453,47 @@ class _MiniCloseButton(QPushButton):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        bg = QColor("#EF4444") if self._hovered else QColor("#232834")
-        border = QColor("#FCA5A5") if self._hovered else QColor("#3F4758")
+        bg = QColor(239, 68, 68, 235) if self._hovered else QColor(35, 40, 52, 210)
+        border = QColor(252, 165, 165, 245) if self._hovered else QColor(255, 255, 255, 65)
         painter.setBrush(bg)
         painter.setPen(QPen(border, 1))
         painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 6, 6)
 
-        fg = QColor("#FFFFFF") if self._hovered else QColor("#E2E8F0")
+        fg = QColor("#FFFFFF")
         pen = QPen(fg, 1.8)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         painter.setPen(pen)
         painter.drawLine(QPointF(6.5, 11.0), QPointF(15.5, 11.0))
 
 
+class _SubtitleContainer(ResizableCard):
+    """Khung vẽ trực tiếp độ mờ của nền bằng QPainter, giữ 100% độ rõ của chữ và nút."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._bg_alpha = 255
+        self._border_alpha = 65
+
+    def set_bg_opacity_percent(self, percent: int):
+        clamped = max(0, min(100, int(percent)))
+        self._bg_alpha = max(1, int(round(255 * clamped / 100.0)))
+        self._border_alpha = max(22, int(round(65 * clamped / 100.0)))
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setBrush(QColor(20, 22, 29, self._bg_alpha))
+        painter.setPen(QPen(QColor(255, 255, 255, self._border_alpha), 1.0))
+        painter.drawRoundedRect(rect, 12.0, 12.0)
+        painter.end()
+        super().paintEvent(event)
+
+
 class SubtitleOverlay(FramelessResizableWindow):
-    """Khung dịch hỗ trợ chỉnh độ trong suốt, có 3 nút nhỏ góc phải trên: [−] [Reset] [Chọn vùng]."""
+    """Khung dịch cố định cỡ, chỉ chỉnh độ mờ nền, chữ trắng viền/bóng đen dễ đọc trên nền sáng."""
+
     restore_requested = pyqtSignal()
     select_region_requested = pyqtSignal()
     reset_requested = pyqtSignal()
@@ -274,92 +504,78 @@ class SubtitleOverlay(FramelessResizableWindow):
     _MIN_HEIGHT = 68
     _DEFAULT_WIDTH = 460
     _DEFAULT_HEIGHT = 140
-    _BG_HEX = "#14161D"
     _DEFAULT_TEXT = "Chọn vùng màn hình để bắt đầu dịch tự động..."
 
-    def __init__(self, initial_opacity_percent: int = 85):
+    def __init__(self, initial_opacity_percent: int = 100):
         super().__init__(
             min_size=(self._MIN_WIDTH, self._MIN_HEIGHT),
             tool_window=True,
             stay_on_top=True,
-            translucent=False,
+            translucent=True,
         )
         self._last_text: str | None = None
         self._opacity_percent = 100
 
-        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
-        self.setAutoFillBackground(True)
-        pal = self.palette()
-        pal.setColor(QPalette.ColorRole.Window, QColor(self._BG_HEX))
-        self.setPalette(pal)
-
         outer_layout = QVBoxLayout(self)
-        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setContentsMargins(2, 2, 2, 2)
         outer_layout.setSpacing(0)
 
-        radius = 8 if is_win11() else 0
-        self.setStyleSheet(f"SubtitleOverlay {{ background-color: {self._BG_HEX}; }}")
-
-        self.container = ResizableCard(self)
+        self.container = _SubtitleContainer(self)
         self.container.setObjectName("subtitleContainer")
         self.container.setStyleSheet(
-            f"""
-            QFrame#subtitleContainer {{
-                background-color: {self._BG_HEX};
-                border: 1px solid #303645;
-                border-radius: {radius}px;
-            }}
-            QScrollArea {{
-                background-color: {self._BG_HEX};
+            """
+            QFrame#subtitleContainer {
+                background: transparent;
                 border: none;
-            }}
-            QScrollBar:vertical {{
-                background-color: #1D212B;
+            }
+            QScrollArea {
+                background: transparent;
+                border: none;
+            }
+            QScrollBar:vertical {
+                background: rgba(255, 255, 255, 18);
                 width: 8px;
                 margin: 26px 0px 8px 4px;
                 border-radius: 4px;
-            }}
-            QScrollBar::handle:vertical {{
-                background-color: #4B5568;
+            }
+            QScrollBar::handle:vertical {
+                background: rgba(255, 255, 255, 115);
                 min-height: 28px;
                 border-radius: 4px;
-            }}
-            QScrollBar::handle:vertical:hover {{
-                background-color: #7D899E;
-            }}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: none; }}
+            }
+            QScrollBar::handle:vertical:hover {
+                background: rgba(255, 255, 255, 185);
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }
             """
         )
         self.bind_resizable_card(self.container)
 
         container_layout = QVBoxLayout(self.container)
-        container_layout.setContentsMargins(14, 10, 10, 10)
+        container_layout.setContentsMargins(12, 8, 10, 8)
 
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.scroll_area.viewport().setStyleSheet(f"background-color: {self._BG_HEX};")
+        self.scroll_area.viewport().setStyleSheet("background: transparent;")
         self.watch_drag_surface(self.scroll_area.viewport())
         self.scroll_area.viewport().installEventFilter(self)
 
         self.label = QLabel()
         self.label.setWordWrap(True)
         self.label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        self.label.setFont(QFont("Segoe UI", 13, QFont.Weight.Medium))
-        # Chừa 78px bên phải cho 3 nút nhỏ [−] [Reset] [Chọn vùng]
-        self.label.setStyleSheet(
-            f"background-color: {self._BG_HEX}; color: #FFFFFF; padding-right: 78px;"
-        )
+        self.label.setFont(QFont("Segoe UI", 13, QFont.Weight.DemiBold))
+        self.label.setContentsMargins(2, 2, 78, 3)
+        self.label.setStyleSheet("background: transparent;")
         self.label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         self.scroll_area.setWidget(self.label)
         container_layout.addWidget(self.scroll_area)
         outer_layout.addWidget(self.container)
 
-        # Ba nút nhỏ đặt nổi ở góc phải trên: [−] [Reset] [Chọn vùng]
         self.btn_close = _MiniCloseButton(self.container)
         self.btn_close.clicked.connect(self.close_requested.emit)
 
@@ -371,21 +587,19 @@ class SubtitleOverlay(FramelessResizableWindow):
 
         self.container.installEventFilter(self)
 
-        self.set_opacity_percent(initial_opacity_percent)
-        self.set_text(self._DEFAULT_TEXT)
         self.resize(self._DEFAULT_WIDTH, self._DEFAULT_HEIGHT)
         self.set_opacity_percent(initial_opacity_percent)
         self.set_text(self._DEFAULT_TEXT)
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(event.rect(), QColor(self._BG_HEX))
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        painter.fillRect(event.rect(), Qt.GlobalColor.transparent)
 
     def set_opacity_percent(self, percent: int):
-        """Chỉnh độ rõ/trong suốt khung dịch (30% = trong suốt nhiều, 100% = nền đặc)."""
-        clamped = max(30, min(100, int(percent)))
+        clamped = max(0, min(100, int(percent)))
         self._opacity_percent = clamped
-        self.setWindowOpacity(clamped / 100.0)
+        self.container.set_bg_opacity_percent(clamped)
 
     def _reposition_corner_btns(self):
         region_x = max(4, self.container.width() - self.btn_region.width() - 8)
@@ -402,7 +616,6 @@ class SubtitleOverlay(FramelessResizableWindow):
 
     def showEvent(self, event):
         super().showEvent(event)
-        apply_rounded_window(self)
         self._reposition_corner_btns()
         self.geometry_changed.emit()
 
@@ -417,6 +630,7 @@ class SubtitleOverlay(FramelessResizableWindow):
 
     def reset_to_initial(self):
         """Xóa toàn bộ nội dung dịch và đưa khung về trạng thái lúc mới mở."""
+        RegionSelector.clear_last_region()
         self._last_text = None
         self.set_text(self._DEFAULT_TEXT)
 
