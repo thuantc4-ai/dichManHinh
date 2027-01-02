@@ -125,14 +125,65 @@ class UpdateDownloader(QThread):
             self.failed.emit(str(e))
 
 
+def _resolve_launcher_exe() -> str | None:
+    """Tìm đường dẫn file DichManHinh.exe gốc (fast-launcher) nếu đang chạy từ thư mục runtime cache."""
+    env_path = os.environ.get("DICHMANHINH_LAUNCHER_EXE", "").strip()
+    if env_path and os.path.isfile(env_path):
+        return os.path.abspath(env_path)
+
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    marker = os.path.join(exe_dir, "launcher_path.txt")
+    if os.path.isfile(marker):
+        try:
+            saved = open(marker, "r", encoding="utf-8").read().strip()
+            if saved and os.path.isfile(saved):
+                return os.path.abspath(saved)
+        except OSError:
+            pass
+    return None
+
+
 def launch_self_replace_bat(new_exe_path: str):
-    """Tạo script .bat đợi app cũ thoát hẳn, ghi đè .exe mới và mở lại với môi trường sạch."""
+    """Tạo script .bat đợi app cũ thoát hẳn, ghi đè .exe mới (hoặc chạy trực tiếp bản mới) và mở lại."""
     current_exe = os.path.abspath(sys.executable)
     exe_dir = os.path.dirname(current_exe)
     new_exe_abs = os.path.abspath(new_exe_path)
     pid = os.getpid()
 
+    is_cached_runtime = os.path.isfile(os.path.join(exe_dir, ".ready"))
+    launcher_exe = _resolve_launcher_exe() if is_cached_runtime else None
+
     bat_path = os.path.join(tempfile.gettempdir(), f"dichmanhinh_update_{pid}.bat")
+
+    if is_cached_runtime and not launcher_exe:
+        # Người dùng chạy từ shortcut và đã xóa file .exe gốc -> chạy thẳng file mới để tự giải nén runtime mới & cập nhật shortcut
+        update_section = f"""
+start "" "{new_exe_abs}"
+"""
+    else:
+        target_exe = launcher_exe if launcher_exe else current_exe
+        target_dir = os.path.dirname(target_exe)
+        update_section = f"""
+:: Ghi đè file mới (dùng copy /Y để chạy ổn cả khi khác ổ C:/D:, thử tối đa 15 lần)
+set /a copy_tries=0
+:copy_loop
+copy /Y "{new_exe_abs}" "{target_exe}" >nul 2>&1
+if errorlevel 1 (
+    set /a copy_tries+=1
+    if %copy_tries% LSS 15 (
+        ping 127.0.0.1 -n 2 >nul
+        goto copy_loop
+    )
+    goto end_script
+)
+
+:: Xóa file tải tạm sau khi đã ghi đè thành công
+del /F /Q "{new_exe_abs}" >nul 2>&1
+
+:: Mở lại bản mới trong thư mục gốc của app
+cd /d "{target_dir}"
+start "" "{target_exe}"
+"""
 
     bat_content = f"""@echo off
 chcp 65001 >nul
@@ -155,29 +206,9 @@ if "%ERRORLEVEL%"=="0" (
     taskkill /PID {pid} /F >nul 2>&1
 )
 
-:: Đợi thêm ~1 giây để tiến trình bootloader cha của PyInstaller nhả khóa file .exe
+:: Đợi thêm ~1 giây để tiến trình cha nhả khóa file .exe
 ping 127.0.0.1 -n 2 >nul
-
-:: Ghi đè file mới (dùng copy /Y để chạy ổn cả khi khác ổ C:/D:, thử tối đa 15 lần)
-set /a copy_tries=0
-:copy_loop
-copy /Y "{new_exe_abs}" "{current_exe}" >nul 2>&1
-if errorlevel 1 (
-    set /a copy_tries+=1
-    if %copy_tries% LSS 15 (
-        ping 127.0.0.1 -n 2 >nul
-        goto copy_loop
-    )
-    goto end_script
-)
-
-:: Xóa file tải tạm sau khi đã ghi đè thành công
-del /F /Q "{new_exe_abs}" >nul 2>&1
-
-:: Mở lại bản mới trong thư mục gốc của app
-cd /d "{exe_dir}"
-start "" "{current_exe}"
-
+{update_section}
 :end_script
 :: Tự xóa file .bat tạm
 del /F /Q "%~f0" >nul 2>&1

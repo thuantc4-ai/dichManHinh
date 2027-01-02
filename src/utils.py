@@ -3,8 +3,8 @@ import sys
 import ctypes
 from ctypes import wintypes
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
+from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPen, QPixmap
 
 WDA_NONE = 0x00000000
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
@@ -42,19 +42,40 @@ def parse_version(ver_str: str) -> tuple[int, ...]:
 
 
 def create_tray_icon() -> QIcon:
-    """Tạo icon dự phòng cho khay hệ thống khi không tìm thấy file assets/app_icon.ico."""
+    """Tạo icon dự phòng đồng bộ giao diện khi không tìm thấy file assets/app_icon.ico."""
     pixmap = QPixmap(64, 64)
     pixmap.fill(Qt.GlobalColor.transparent)
 
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    painter.setBrush(QColor("#0F172A"))
-    painter.setPen(QColor("#38BDF8"))
-    painter.drawRoundedRect(2, 2, 60, 60, 14, 14)
 
-    painter.setPen(QColor("#38BDF8"))
-    painter.setFont(QFont("Segoe UI", 30, QFont.Weight.Bold))
-    painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, "D")
+    bg_grad = QLinearGradient(QPointF(2, 2), QPointF(62, 62))
+    bg_grad.setColorAt(0.0, QColor("#1E293B"))
+    bg_grad.setColorAt(1.0, QColor("#090E1A"))
+    painter.setBrush(bg_grad)
+    painter.setPen(QPen(QColor("#38BDF8"), 1.6))
+    painter.drawRoundedRect(QRectF(2.5, 2.5, 59, 59), 14, 14)
+
+    # Khung góc quét màn hình
+    bracket_pen = QPen(QColor("#22D3EE"), 2.8)
+    bracket_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(bracket_pen)
+    for x, y, dx, dy in (
+        (10, 10, 9, 9),
+        (54, 10, -9, 9),
+        (10, 54, 9, -9),
+        (54, 54, -9, -9),
+    ):
+        painter.drawLine(x, y, x + dx, y)
+        painter.drawLine(x, y, x, y + dy)
+
+    # Ô chữ nổi xanh cyan
+    painter.setBrush(QColor("#0EA5E9"))
+    painter.setPen(QPen(QColor("#BAE6FD"), 1.0))
+    painter.drawRoundedRect(QRectF(24, 24, 24, 24), 5, 5)
+    painter.setPen(QColor("#08101E"))
+    painter.setFont(QFont("Segoe UI", 13, QFont.Weight.Bold))
+    painter.drawText(QRectF(24, 24, 24, 24), Qt.AlignmentFlag.AlignCenter, "A")
     painter.end()
 
     return QIcon(pixmap)

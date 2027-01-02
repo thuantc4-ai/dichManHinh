@@ -2,7 +2,7 @@ import math
 import os
 import sys
 import ctypes
-import webbrowser
+import threading
 
 from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
 from PyQt6.QtGui import (
@@ -33,15 +33,12 @@ from PyQt6.QtWidgets import (
 )
 
 from config import APP_VERSION
-from ocr_worker import TranslationWorker
-from ui_dictionary import DictionaryWindow
 from ui_overlay import RegionSelector, SubtitleOverlay
 from ui_window_base import (
     FramelessResizableWindow,
     ResizableCard,
     enable_safe_resizing,
 )
-from updater import UpdateChecker, UpdateDownloader, launch_self_replace_bat
 from utils import (
     apply_rounded_window,
     create_tray_icon,
@@ -68,11 +65,12 @@ def get_app_icon() -> QIcon:
         "_MEIPASS",
         os.path.abspath(os.path.join(os.path.dirname(__file__), "..")),
     )
-    icon_path = os.path.join(base_dir, "assets", "app_icon.ico")
-    if os.path.exists(icon_path):
-        icon = QIcon(icon_path)
-        if not icon.isNull():
-            return icon
+    for filename in ("app_icon.ico", "app_icon.png"):
+        icon_path = os.path.join(base_dir, "assets", filename)
+        if os.path.exists(icon_path):
+            icon = QIcon(icon_path)
+            if not icon.isNull():
+                return icon
     return create_tray_icon()
 
 
@@ -174,7 +172,7 @@ def make_lang_icon(src_code: str, tgt_code: str) -> QIcon:
 class ControlBar(FramelessResizableWindow):
     """Thanh điều khiển chính: gọn nhẹ, không nút tạm dừng, có thanh chỉnh độ trong suốt nền dịch."""
 
-    DEFAULT_OVERLAY_OPACITY = 100
+    DEFAULT_OVERLAY_OPACITY = 85
 
     def __init__(self, app_icon: QIcon):
         super().__init__(
@@ -188,11 +186,11 @@ class ControlBar(FramelessResizableWindow):
         self._menu_collapsed = False
         self._capture_off_timers: dict[int, QTimer] = {}
 
-        self.worker: TranslationWorker | None = None
+        self.worker = None
         self.selector: RegionSelector | None = None
-        self.dict_window: DictionaryWindow | None = None
-        self.update_checker: UpdateChecker | None = None
-        self.update_downloader: UpdateDownloader | None = None
+        self.dict_window = None
+        self.update_checker = None
+        self.update_downloader = None
 
         self.setWindowTitle(f"Dịch Màn Hình v{APP_VERSION}")
         self.setWindowIcon(self.app_icon)
@@ -200,6 +198,7 @@ class ControlBar(FramelessResizableWindow):
         self.overlay = SubtitleOverlay(
             initial_opacity_percent=self.DEFAULT_OVERLAY_OPACITY
         )
+        self.overlay.setWindowIcon(self.app_icon)
         self.overlay.restore_requested.connect(self.show_control_bar)
         self.overlay.select_region_requested.connect(self.open_region_selector)
         self.overlay.reset_requested.connect(self.reset_translation_content)
@@ -214,7 +213,18 @@ class ControlBar(FramelessResizableWindow):
         self.overlay.show()
         self.show()
 
+        QTimer.singleShot(250, self._warmup_background_modules)
         QTimer.singleShot(1500, lambda: self.check_for_updates(silent=True))
+
+    def _warmup_background_modules(self):
+        """Nạp trước các module nặng ở luồng nền sau khi cửa sổ đã hiện ngay lập tức."""
+        def _load():
+            try:
+                import ocr_worker  # noqa: F401
+            except Exception:
+                pass
+
+        threading.Thread(target=_load, daemon=True).start()
 
     def _build_ui(self):
         root_layout = QVBoxLayout(self)
@@ -779,6 +789,8 @@ class ControlBar(FramelessResizableWindow):
         if self.region is None:
             return
 
+        from ocr_worker import TranslationWorker
+
         self.worker = TranslationWorker(
             region=self.region,
             ocr_lang=self.get_current_ocr_lang(),
@@ -797,6 +809,8 @@ class ControlBar(FramelessResizableWindow):
 
     def toggle_dictionary(self):
         if self.dict_window is None:
+            from ui_dictionary import DictionaryWindow
+
             self.dict_window = DictionaryWindow(self.get_current_ocr_lang)
             self.dict_window.setWindowIcon(self.app_icon)
             enable_safe_resizing(self.dict_window, min_size=(340, 260))
@@ -814,6 +828,8 @@ class ControlBar(FramelessResizableWindow):
     def check_for_updates(self, silent: bool = False):
         if self.update_checker is not None and self.update_checker.isRunning():
             return
+        from updater import UpdateChecker
+
         self.update_checker = UpdateChecker(silent=silent)
         self.update_checker.update_available.connect(self._on_update_available)
         self.update_checker.up_to_date.connect(
@@ -849,6 +865,8 @@ class ControlBar(FramelessResizableWindow):
         if is_frozen and is_exe_url:
             if self.update_downloader is not None and self.update_downloader.isRunning():
                 return
+            from updater import UpdateDownloader
+
             self.btn_update.setEnabled(False)
             self.btn_update.setText("Đang tải...")
             self.overlay.set_text(f"Đang tải bản cập nhật v{latest_ver}...")
@@ -858,6 +876,8 @@ class ControlBar(FramelessResizableWindow):
             self.update_downloader.failed.connect(self._on_update_failed)
             self.update_downloader.start()
         elif download_url:
+            import webbrowser
+
             webbrowser.open(download_url)
 
     def _on_update_downloaded(self, new_exe_path: str):
@@ -867,6 +887,8 @@ class ControlBar(FramelessResizableWindow):
             QMessageBox.warning(None, "Lỗi cập nhật", "File cập nhật tải về không hợp lệ.")
             return
         try:
+            from updater import launch_self_replace_bat
+
             launch_self_replace_bat(new_exe_path)
             QTimer.singleShot(150, self.close_app)
         except Exception as e:
@@ -894,6 +916,18 @@ class ControlBar(FramelessResizableWindow):
         QApplication.quit()
 
 
+def _ensure_shortcuts_async():
+    def _run():
+        try:
+            from shortcut_manager import ensure_default_shortcuts
+
+            ensure_default_shortcuts()
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 def main():
     try:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("DichManHinh.App.1")
@@ -912,6 +946,7 @@ def main():
         app.setWindowIcon(app_icon)
 
     controller = ControlBar(app_icon)
+    QTimer.singleShot(400, _ensure_shortcuts_async)
     sys.exit(app.exec())
 
 

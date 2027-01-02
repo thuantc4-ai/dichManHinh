@@ -16,6 +16,7 @@ from PyQt6.QtGui import QColor, QCursor, QFont, QPainter, QPen, QRegion
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
+    QHBoxLayout,
     QLabel,
     QPushButton,
     QScrollArea,
@@ -501,9 +502,9 @@ class SubtitleOverlay(FramelessResizableWindow):
     geometry_changed = pyqtSignal()
 
     _MIN_WIDTH = 220
-    _MIN_HEIGHT = 68
+    _MIN_HEIGHT = 86
     _DEFAULT_WIDTH = 460
-    _DEFAULT_HEIGHT = 140
+    _DEFAULT_HEIGHT = 152
     _DEFAULT_TEXT = "Chọn vùng màn hình để bắt đầu dịch tự động..."
 
     def __init__(self, initial_opacity_percent: int = 100):
@@ -528,6 +529,9 @@ class SubtitleOverlay(FramelessResizableWindow):
                 background: transparent;
                 border: none;
             }
+            QWidget#overlayToolbar {
+                background: transparent;
+            }
             QScrollArea {
                 background: transparent;
                 border: none;
@@ -535,7 +539,7 @@ class SubtitleOverlay(FramelessResizableWindow):
             QScrollBar:vertical {
                 background: rgba(255, 255, 255, 18);
                 width: 8px;
-                margin: 26px 0px 8px 4px;
+                margin: 2px 0px 4px 4px;
                 border-radius: 4px;
             }
             QScrollBar::handle:vertical {
@@ -553,9 +557,34 @@ class SubtitleOverlay(FramelessResizableWindow):
         self.bind_resizable_card(self.container)
 
         container_layout = QVBoxLayout(self.container)
-        container_layout.setContentsMargins(12, 8, 10, 8)
+        container_layout.setContentsMargins(10, 6, 10, 8)
+        container_layout.setSpacing(4)
 
-        self.scroll_area = QScrollArea()
+        # --- Thanh công cụ riêng ở hàng trên cùng ---
+        self.toolbar = QWidget(self.container)
+        self.toolbar.setObjectName("overlayToolbar")
+        self.watch_drag_surface(self.toolbar)
+
+        toolbar_layout = QHBoxLayout(self.toolbar)
+        toolbar_layout.setContentsMargins(0, 0, 0, 0)
+        toolbar_layout.setSpacing(4)
+
+        self.btn_close = _MiniCloseButton(self.toolbar)
+        self.btn_close.clicked.connect(self.close_requested.emit)
+
+        self.btn_reset = _MiniResetButton(self.toolbar)
+        self.btn_reset.clicked.connect(self.reset_requested.emit)
+
+        self.btn_region = _MiniRegionButton(self.toolbar)
+        self.btn_region.clicked.connect(self.select_region_requested.emit)
+
+        toolbar_layout.addStretch(1)
+        toolbar_layout.addWidget(self.btn_close)
+        toolbar_layout.addWidget(self.btn_reset)
+        toolbar_layout.addWidget(self.btn_region)
+
+        # --- Khu vực nội dung dịch nằm hoàn toàn bên dưới thanh công cụ ---
+        self.scroll_area = QScrollArea(self.container)
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -568,24 +597,16 @@ class SubtitleOverlay(FramelessResizableWindow):
         self.label.setWordWrap(True)
         self.label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.label.setFont(QFont("Segoe UI", 13, QFont.Weight.DemiBold))
-        self.label.setContentsMargins(2, 2, 78, 3)
-        self.label.setStyleSheet("background: transparent;")
+        self.label.setContentsMargins(2, 2, 4, 3)
+        self.label.setStyleSheet("color: #F8FAFC; background: transparent;")
         self.label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         self.scroll_area.setWidget(self.label)
-        container_layout.addWidget(self.scroll_area)
+        self.toolbar.installEventFilter(self)
+
+        container_layout.addWidget(self.toolbar)
+        container_layout.addWidget(self.scroll_area, 1)
         outer_layout.addWidget(self.container)
-
-        self.btn_close = _MiniCloseButton(self.container)
-        self.btn_close.clicked.connect(self.close_requested.emit)
-
-        self.btn_reset = _MiniResetButton(self.container)
-        self.btn_reset.clicked.connect(self.reset_requested.emit)
-
-        self.btn_region = _MiniRegionButton(self.container)
-        self.btn_region.clicked.connect(self.select_region_requested.emit)
-
-        self.container.installEventFilter(self)
 
         self.resize(self._DEFAULT_WIDTH, self._DEFAULT_HEIGHT)
         self.set_opacity_percent(initial_opacity_percent)
@@ -601,22 +622,8 @@ class SubtitleOverlay(FramelessResizableWindow):
         self._opacity_percent = clamped
         self.container.set_bg_opacity_percent(clamped)
 
-    def _reposition_corner_btns(self):
-        region_x = max(4, self.container.width() - self.btn_region.width() - 8)
-        reset_x = max(4, region_x - self.btn_reset.width() - 4)
-        close_x = max(4, reset_x - self.btn_close.width() - 4)
-
-        self.btn_close.move(close_x, 8)
-        self.btn_reset.move(reset_x, 8)
-        self.btn_region.move(region_x, 8)
-
-        self.btn_close.raise_()
-        self.btn_reset.raise_()
-        self.btn_region.raise_()
-
     def showEvent(self, event):
         super().showEvent(event)
-        self._reposition_corner_btns()
         self.geometry_changed.emit()
 
     def moveEvent(self, event):
@@ -625,7 +632,6 @@ class SubtitleOverlay(FramelessResizableWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._reposition_corner_btns()
         self.geometry_changed.emit()
 
     def reset_to_initial(self):
@@ -644,13 +650,11 @@ class SubtitleOverlay(FramelessResizableWindow):
 
     def eventFilter(self, obj, event):
         etype = event.type()
-
-        if obj is self.container and etype == QEvent.Type.Resize:
-            self._reposition_corner_btns()
-            return False
+        scroll = getattr(self, "scroll_area", None)
+        toolbar = getattr(self, "toolbar", None)
 
         if (
-            obj is self.scroll_area.viewport()
+            ((scroll is not None and obj is scroll.viewport()) or obj is toolbar)
             and etype == QEvent.Type.MouseButtonDblClick
             and event.button() == Qt.MouseButton.LeftButton
             and self.window_controller.hit_test_edges(event.globalPosition().toPoint()) is None
